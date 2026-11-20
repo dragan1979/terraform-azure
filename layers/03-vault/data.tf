@@ -14,6 +14,5 @@ data "azurerm_subnet" "pe_subnet" {
 data "http" "my_ip" {
   url = "https://ifconfig.me/ip"
 }
-
 # Getting the current client configuration for the Azure provider (E.g. Tenant ID, Subscription ID, etc.)
 data "azurerm_client_config" "current" {}

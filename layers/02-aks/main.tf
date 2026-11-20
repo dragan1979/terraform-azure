@@ -23,6 +23,6 @@ module "aks" {
   subnet_id           = data.azurerm_subnet.aks_nodes.id
   vnet_id             = data.azurerm_virtual_network.vnet.id
   tags                = local.common_tags
-  vm_size             = "Standard_E2s_v3"
-  node_count          = 2
+  vm_size             = "Standard_B2s_v2"
+  node_count          = 1
 }
