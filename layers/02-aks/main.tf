@@ -9,20 +9,20 @@ locals {
 }
 
 resource "azurerm_resource_group" "aks_rg" {
-  name     = "aks-resource-group"
+  name     = var.aks_resource_group_name
   location = var.region
   tags     = local.common_tags
 }
 
 module "aks" {
   source              = "../../modules/aks"
-  cluster_name        = "retail-store-aks"
+  cluster_name        = var.aks_cluster_name
   location            = azurerm_resource_group.aks_rg.location
   resource_group_name = azurerm_resource_group.aks_rg.name
-  dns_prefix          = "retail-store-aks"
+  dns_prefix          = var.aks_cluster_name
   subnet_id           = data.azurerm_subnet.aks_nodes.id
   vnet_id             = data.azurerm_virtual_network.vnet.id
   tags                = local.common_tags
-  vm_size             = "Standard_B2s_v2"
+  vm_size             = "Standard_E2s_v3"
   node_count          = 1
 }

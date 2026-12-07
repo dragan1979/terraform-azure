@@ -20,7 +20,6 @@ variable "pe_subnet_prefix" {
 
 variable "region" {
   type        = string
-  default     = "italynorth"
   description = "The Azure region"
 }
 
@@ -39,4 +38,14 @@ variable "extra_tags" {
   type        = map(string)
   description = "Optional additional tags specific to this environment or deployment."
   default     = {}
+}
+
+variable "aks_cluster_name" {
+  type        = string
+  description = "The name of the AKS cluster"
+}
+
+variable "aks_resource_group_name" {
+  type        = string
+  description = "The name of the resource group where the AKS cluster is deployed"
 }

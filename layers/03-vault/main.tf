@@ -29,3 +29,34 @@ module "keyvault" {
   # subscription_id     = data.azurerm_client_config.current.subscription_id
   tags = local.common_tags
 }
+
+
+# User assigned identity for Key Vault seeder (read/write) and reader (read-only) workloads
+
+module "kv_seeder_identity" {
+  source               = "../../modules/workload-identity"
+  name                 = "uami-kv-seeder"
+  location             = azurerm_resource_group.vault_rg.location
+  resource_group_name  = azurerm_resource_group.vault_rg.name
+  oidc_issuer_url      = data.azurerm_kubernetes_cluster.aks.oidc_issuer_url
+  namespace            = "retail-store"
+  service_account_name = "sa-retail-store"
+  key_vault_id         = module.keyvault.key_vault_id
+  role_definition_name = "Key Vault Secrets Officer"
+  tags                 = local.common_tags
+  depends_on           = [module.keyvault]
+}
+
+module "kv_seeder_identity_reader" {
+  source               = "../../modules/workload-identity"
+  name                 = "uami-retail-store-app-reader"
+  location             = azurerm_resource_group.vault_rg.location
+  resource_group_name  = azurerm_resource_group.vault_rg.name
+  oidc_issuer_url      = data.azurerm_kubernetes_cluster.aks.oidc_issuer_url
+  namespace            = "retail-store"
+  service_account_name = "sa-retail-store-app-reader"
+  key_vault_id         = module.keyvault.key_vault_id
+  role_definition_name = "Key Vault Secrets User"
+  tags                 = local.common_tags
+  depends_on           = [module.keyvault]
+}

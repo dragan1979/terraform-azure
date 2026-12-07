@@ -1,6 +1,5 @@
 variable "region" {
   type        = string
-  default     = "italynorth"
   description = "The Azure region"
 }
 

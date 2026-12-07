@@ -18,7 +18,7 @@ resource "azurerm_key_vault" "kv" {
   sku_name = "standard"
 
   # Production Standard: Use RBAC instead of legacy access policies
-  rbac_authorization_enabled = true
+  enable_rbac_authorization = true
 
   # Prevents accidental permanent deletion (Soft Delete is mandatory in Azure now)
   soft_delete_retention_days = 7
