@@ -21,10 +21,12 @@ Splitting state per layer keeps plans fast, limits blast radius (a change to Key
   - [Parameters](#parameters)
   - [What the template does](#what-the-template-does)
   - [Usage example](#usage-example)
-- [Secrets seeding template](#secrets-seeding-template)
+- [Secrets seeding and identities](#secrets-seeding-and-identities)
 - [Running locally](#running-locally)
 - [Adding a new layer](#adding-a-new-layer)
+- [Design decisions](#design-decisions)
 - [Known gotchas](#known-gotchas)
+- [Further reading](#further-reading)
 
 ---
 
@@ -51,7 +53,7 @@ Splitting state per layer keeps plans fast, limits blast radius (a change to Key
 | 3 | `layers/03-vault` | Azure Key Vault |
 | – | `templates/seed-keyvault-secrets.yaml` | Post-deploy step that seeds Key Vault secrets for the cluster |
 
-Each layer is deployed only after the previous one succeeded. Layers read each other's outputs via remote state / data sources instead of sharing a single state file.
+Each layer is deployed only after the previous one succeeded. Layers do **not** share state or read each other's state files: each layer looks up what it needs (e.g. the subnet) directly from the Azure Resource Manager API with `data` sources.
 
 ---
 
@@ -68,7 +70,7 @@ Each layer is deployed only after the previous one succeeded. Layers read each o
 │   ├── 02-aks/                # Root module: AKS
 │   └── 03-vault/              # Root module: Key Vault
 ├── modules/                   # Reusable child modules consumed by the layers
-├── environments/              # Per-environment configuration (dev / staging / prod)
+├── environments/              # dev.tfvars, staging.tfvars, prod.tfvars
 ├── provider.tf
 ├── root.tf
 ├── variables.tf
@@ -99,7 +101,13 @@ State is stored in an Azure Storage Account using the `azurerm` backend. The pip
 | Storage account | `storageAccountName` |
 | Container | `containerName` (`tfstate`) |
 
-Every layer/environment combination gets its own state blob, which is what keeps the layers decoupled.
+Every layer/environment combination gets its own state blob, which is what keeps the layers decoupled:
+
+```
+dev-network.tfstate    dev-aks.tfstate    dev-vault.tfstate
+staging-network.tfstate  ...
+prod-network.tfstate     ...
+```
 
 > Create the storage account and container once, outside of this repo's pipeline (chicken-and-egg: the pipeline needs the backend to exist before the first `init`).
 
@@ -175,8 +183,6 @@ The gate is `eq(variables['Build.SourceBranch'], 'refs/heads/<branch>')` on the 
 
 A reusable jobs template that runs Terraform for **one layer in one environment**. The entry pipeline calls it once per layer instead of repeating the Terraform steps.
 
-<!-- Review this section against templates/terraform-deploy.yaml and adjust step names/details to match. -->
-
 ### Parameters
 
 | Parameter | Description |
@@ -193,13 +199,40 @@ A reusable jobs template that runs Terraform for **one layer in one environment*
 
 ### What the template does
 
-1. **Install Terraform** at the pinned `terraformVersion`.
-2. **Authenticate to Azure** through the service connection (OIDC / federated token). The subscription is set explicitly (`ARM_SUBSCRIPTION_ID`) so `init`, `plan` and `apply` do not fail with a missing-subscription error.
-3. **`terraform init`** with the `azurerm` backend configured from the storage parameters.
-4. **`terraform plan`** for the selected environment, saved to a plan file.
-5. **Publish the plan** as a pipeline artifact so what gets applied is exactly what was reviewed.
-6. **Approval gate**: the apply runs as a *deployment job* against the Azure DevOps `environment`, so approvals/checks configured on that environment pause the run.
-7. **`terraform apply`** of the saved plan.
+Each call creates two jobs for the layer, so what gets applied is exactly what was planned.
+
+**Plan job: `Plan_<layer>_<env>`**
+1. Install Terraform at the pinned `terraformVersion`.
+2. Scan the code with Trivy (security gate).
+3. Authenticate with OIDC (see below).
+4. `terraform init` against the `azurerm` backend, key `<env>-<layer>.tfstate`.
+5. `terraform plan -input=false -out=<layer>.tfplan`; the full diff is printed to the console for review.
+6. Publish the plan as the artifact `tfplan-<layer>-<env>`.
+
+**Deploy job: `Deploy_<layer>_<env>`** (deployment job on the Azure DevOps `environment`)
+1. Download `tfplan-<layer>-<env>`.
+2. `terraform apply -input=false <layer>.tfplan`. No `-var-file` or `-var` flags are passed, so Terraform executes only the graph that was compiled and reviewed during plan.
+
+**Approvals**
+
+| Environment | Behaviour |
+|-------------|-----------|
+| `development`, `staging` | Plan artifact is applied automatically once validation and scans pass |
+| `production` | **Manual approval check** on the Azure DevOps Environment pauses the run between Plan and Apply so a reviewer can audit the exact diff |
+
+**Zero-secret authentication (OIDC / workload identity federation)**
+
+No client secrets or certificates are stored anywhere; the service connection exchanges a short-lived federated token with Microsoft Entra ID on each run:
+
+```bash
+export ARM_CLIENT_ID=$servicePrincipalId
+export ARM_OIDC_TOKEN=$idToken
+export ARM_TENANT_ID=$tenantId
+export ARM_USE_OIDC=true
+export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+```
+
+`ARM_SUBSCRIPTION_ID` must be set explicitly, otherwise `init`, `plan` and `apply` fail.
 
 ### Usage example
 
@@ -224,14 +257,51 @@ A reusable jobs template that runs Terraform for **one layer in one environment*
 
 ---
 
-## Secrets seeding template
+## Secrets seeding and identities
 
-`templates/seed-keyvault-secrets.yaml` runs after the Key Vault layer is deployed and populates the vault for the AKS workload. It takes the same parameters as the deploy template plus:
+Application secrets (database and RabbitMQ passwords) are generated **inside the cluster** and written straight to Key Vault. The values never pass through pipeline variables, logs or Terraform state.
 
-| Parameter | Description |
-|-----------|-------------|
-| `aksResourceGroup` | Resource group of the AKS cluster |
-| `aksClusterName` | AKS cluster name, e.g. `prod-retail-store-aks` |
+### Identities
+
+| Identity | Type | Used by | Access |
+|----------|------|---------|--------|
+| Pipeline service connection | Entra app with workload identity federation (OIDC) | Azure DevOps | Deploys the layers, reads state, runs `az aks command invoke` |
+| `kv_seeder_identity` | User-assigned managed identity (UAMI) | `kv-secret-seeder` Job (ServiceAccount `sa-retail-store`, namespace `retail-store`) | Key Vault Secrets Officer on the vault (write) |
+| `kv_seeder_identity_reader` | User-assigned managed identity (UAMI) | External Secrets Operator / read-only workloads | Key Vault Secrets User on the vault (read) |
+
+Both UAMIs are created by the **workload-identity module**, which creates three resources:
+
+- `azurerm_user_assigned_identity`: the Azure identity of the workload (outputs `client_id`, `principal_id`, `identity_id`)
+- `azurerm_federated_identity_credential`: trusts tokens from the AKS OIDC issuer for one ServiceAccount (`subject = system:serviceaccount:<namespace>:<service_account_name>`, `audience = api://AzureADTokenExchange`)
+- `azurerm_role_assignment`: grants the role given in `role_definition_name`, scoped to the Key Vault (`key_vault_id`)
+
+Layer `03-vault` exposes `key_vault_name`, `uami_client_id`, `uami_principal_id`, `uami_reader_client_id` and `uami_reader_principal_id`. The seeding stage reads `key_vault_name` and `uami_client_id` from state.
+
+Layer `03-vault` finds its inputs with ARM `data` sources: the VNet and the private-endpoint subnet (`snet-private-endpoints`) from layer 01, and the AKS cluster from layer 02.
+
+### How seeding works (`templates/seed-keyvault-secrets.yaml`)
+
+The Key Vault is reached over a private endpoint and the AKS API server is private, so a Microsoft-hosted agent can reach neither directly. The template works around this with `az aks command invoke`, which sends the commands through Azure Resource Manager instead of opening a network path to the cluster.
+
+1. Install Terraform, authenticate with OIDC and run `terraform init` against the layer's state.
+2. Read `key_vault_name` and `uami_client_id` from the outputs.
+3. Render a manifest with `envsubst` containing a Namespace, a ServiceAccount annotated with `azure.workload.identity/client-id`, and the Job `kv-secret-seeder`.
+4. `az aks command invoke` uploads the manifest, applies it, polls the Job for up to 180 seconds and prints pod diagnostics on failure.
+5. The AKS Workload Identity webhook injects `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE` into the pod. The pod runs `az login --federated-token`, then for each name in `secretNames` skips the secret if it exists (`[SKIP]`) or creates a random 24-character alphanumeric value from `/dev/urandom` (`[CREATE]`).
+6. The step reads the remote `exitCode` from the JSON response and fails the stage if it is not 0 (`az aks command invoke` itself succeeds even when the Job fails).
+
+Reruns are safe because existing secrets are never overwritten.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `layer` | `vault` | Layer being deployed |
+| `environment`, `envName` | – | Azure DevOps environment / short name |
+| `workingDir` | – | Directory of the vault layer |
+| `aksResourceGroup`, `aksClusterName` | – | Cluster the Job runs in |
+| `namespace` | `retail-store` | Namespace for the Job and ServiceAccount |
+| `serviceAccountName` | `sa-retail-store` | Must match the federated credential subject |
+| `secretNames` | `catalog-db-root-password catalog-db-app-password catalog-db-repl-password orders-db-app-password orders-db-superuser-password rabbitmq-password` | Secrets to create (space or comma separated) |
+| `azureServiceConnection`, `storageAccountResourceGroup`, `storageAccountName`, `containerName`, `terraformVersion` | – | Same as the deploy template |
 
 ---
 
@@ -246,7 +316,7 @@ terraform init \
   -backend-config="resource_group_name=<state-rg>" \
   -backend-config="storage_account_name=<state-storage-account>" \
   -backend-config="container_name=tfstate" \
-  -backend-config="key=<layer>-<env>.tfstate"
+  -backend-config="key=<env>-<layer>.tfstate"
 
 terraform plan
 ```
@@ -259,3 +329,38 @@ for layer in layers/*/; do
   (cd "$layer" && terraform init -backend=false && terraform validate)
 done
 ```
+
+## Design decisions
+
+**Layered state instead of a monolith.** One state file for VNet, AKS and Key Vault means a failed node pool change can lock or corrupt the networking foundation. Per-layer state keeps the blast radius to one layer.
+
+**ARM lookups instead of `terraform_remote_state`.** Layer 2 needs the subnet from layer 1, but reading layer 1's state would require access to the state storage account and couples the layers. Instead:
+
+```hcl
+# layers/02-aks/main.tf
+data "azurerm_subnet" "aks_nodes" {
+  name                 = "snet-aks-nodes"
+  virtual_network_name = "infra-vnet"
+  resource_group_name  = "vnet-rg"
+}
+```
+
+The identity running the layer only needs Azure RBAC `Reader` on the network resource group and no access to the raw state blob, so layers can even live in different repos or teams.
+
+**Ordering lives in the pipeline.** Terraform's `depends_on` cannot cross state boundaries, so ordering is done with stage `dependsOn`/`condition: succeeded()`. If the network stage fails, the AKS stage never starts.
+
+**Plan once, apply that plan.** A saved `.tfplan` is published as an artifact and applied unchanged, so infrastructure changing between review and apply cannot sneak extra changes in.
+
+**Control plane in Terraform, workers in GitOps.** `layers/02-aks` owns the AKS control plane, OIDC/Workload Identity, Node Auto-Provisioning and a single tainted `system` pool (`CriticalAddonsOnly=true:NoSchedule`). Dynamic worker capacity (Karpenter `AKSNodeClass`/`NodePool`) is owned by Argo CD from a separate GitOps repo, which avoids autoscaler-driven state drift. See [Part 2](https://adminjournal.substack.com/p/part-2-zero-idle-compute-on-private).
+
+**Quota cold start.** New subscriptions often have zero quota for common VM families. List what is available before choosing a region/SKU:
+
+```powershell
+$usage = az vm list-usage --location <region> -o json | ConvertFrom-Json
+$usage | Where-Object { [int]$_.limit -gt 0 -and $_.name.value -like "*Family*" }
+```
+
+## Further reading
+
+- [Part 1: Architecting Production Terraform on Azure: Decoupled Layers, Zero-Secret CI/CD](https://adminjournal.substack.com/p/architecting-production-terraform)
+- [Part 2: Zero idle compute on private AKS](https://adminjournal.substack.com/p/part-2-zero-idle-compute-on-private)
