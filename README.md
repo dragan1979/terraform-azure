@@ -49,7 +49,7 @@ Splitting state per layer keeps plans fast, limits blast radius (a change to Key
 | Layer | Path | Purpose |
 |-------|------|---------|
 | 1 | `layers/01-network` | Networking foundation |
-| 2 | `layers/02-aks` | AKS cluster |
+| 2 | `layers/02-aks` | Private AKS cluster: OIDC issuer, workload identity, Key Vault CSI add-on, NAT gateway egress |
 | 3 | `layers/03-vault` | Azure Key Vault |
 | – | `templates/seed-keyvault-secrets.yaml` | Post-deploy step that seeds Key Vault secrets for the cluster |
 
@@ -267,7 +267,8 @@ Application secrets (database and RabbitMQ passwords) are generated **inside the
 |----------|------|---------|--------|
 | Pipeline service connection | Entra app with workload identity federation (OIDC) | Azure DevOps | Deploys the layers, reads state, runs `az aks command invoke` |
 | `kv_seeder_identity` | User-assigned managed identity (UAMI) | `kv-secret-seeder` Job (ServiceAccount `sa-retail-store`, namespace `retail-store`) | Key Vault Secrets Officer on the vault (write) |
-| `kv_seeder_identity_reader` | User-assigned managed identity (UAMI) | External Secrets Operator / read-only workloads | Key Vault Secrets User on the vault (read) |
+| `kv_seeder_identity_reader` | User-assigned managed identity (UAMI) | Read-only workloads (secrets reach pods through the AKS Key Vault CSI add-on) | Key Vault Secrets User on the vault (read) |
+| AKS cluster identity | System-assigned managed identity | AKS control plane / cloud controller manager | Network Contributor on the AKS subnet (NAT gateway, load balancer and NSG rules for Traefik) |
 
 Both UAMIs are created by the **workload-identity module**, which creates three resources:
 
@@ -351,7 +352,14 @@ The identity running the layer only needs Azure RBAC `Reader` on the network res
 
 **Plan once, apply that plan.** A saved `.tfplan` is published as an artifact and applied unchanged, so infrastructure changing between review and apply cannot sneak extra changes in.
 
-**Control plane in Terraform, workers in GitOps.** `layers/02-aks` owns the AKS control plane, OIDC/Workload Identity, Node Auto-Provisioning and a single tainted `system` pool (`CriticalAddonsOnly=true:NoSchedule`). Dynamic worker capacity (Karpenter `AKSNodeClass`/`NodePool`) is owned by Argo CD from a separate GitOps repo, which avoids autoscaler-driven state drift. See [Part 2](https://adminjournal.substack.com/p/part-2-zero-idle-compute-on-private).
+**AKS layer configuration.** `layers/02-aks` builds a private cluster with:
+
+- `private_cluster_enabled = true`: the API server is only reachable inside the VNet (the reason the seeding stage uses `az aks command invoke`)
+- `oidc_issuer_enabled` and `workload_identity_enabled`: pods get Azure identities through federated tokens, with no stored credentials
+- `key_vault_secrets_provider` with `secret_rotation_enabled` (checked every 2 minutes): the built-in Key Vault CSI add-on mounts secrets into pods and can sync them into native Kubernetes Secrets, so no third-party operator such as External Secrets Operator is needed
+- `outbound_type = "userAssignedNATGateway"` with the Azure CNI plugin, and service CIDR `172.16.0.0/16` kept separate from the VNet range
+- a system-assigned cluster identity with **Network Contributor** on the AKS subnet, so the cloud controller manager can attach the NAT gateway and create the NSG rules for the Traefik load balancer
+- a plain `default` node pool sized by `node_count` and `vm_size`. Node Auto-Provisioning and Karpenter are not configured in this repo.
 
 **Quota cold start.** New subscriptions often have zero quota for common VM families. List what is available before choosing a region/SKU:
 
