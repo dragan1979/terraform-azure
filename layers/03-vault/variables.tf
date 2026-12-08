@@ -26,12 +26,8 @@ variable "region" {
 
 variable "environment" {
   type        = string
-  description = "Target deployment environment (e.g., dev, staging, prod)."
-
-  validation {
-    condition     = contains(["dev", "staging", "prod"], var.environment)
-    error_message = "The environment must be one of: dev, staging, prod."
-  }
+  description = "Environments for which to provision reader managed identities"
+  default     = ""
 }
 
 variable "extra_tags" {

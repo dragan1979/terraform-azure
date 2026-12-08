@@ -35,12 +35,12 @@ module "keyvault" {
 
 module "kv_seeder_identity" {
   source               = "../../modules/workload-identity"
-  name                 = "uami-kv-seeder"
+  name                 = "${var.environment}-uami-retail-store-app"
   location             = azurerm_resource_group.vault_rg.location
   resource_group_name  = azurerm_resource_group.vault_rg.name
   oidc_issuer_url      = data.azurerm_kubernetes_cluster.aks.oidc_issuer_url
-  namespace            = "retail-store"
-  service_account_name = "sa-retail-store"
+  namespace            = "${var.environment}-retail-store"
+  service_account_name = "${var.environment}-sa-retail-store-app"
   key_vault_id         = module.keyvault.key_vault_id
   role_definition_name = "Key Vault Secrets Officer"
   tags                 = local.common_tags
@@ -49,12 +49,12 @@ module "kv_seeder_identity" {
 
 module "kv_seeder_identity_reader" {
   source               = "../../modules/workload-identity"
-  name                 = "uami-retail-store-app-reader"
+  name                 = "${var.environment}-uami-retail-store-app-reader"
   location             = azurerm_resource_group.vault_rg.location
   resource_group_name  = azurerm_resource_group.vault_rg.name
   oidc_issuer_url      = data.azurerm_kubernetes_cluster.aks.oidc_issuer_url
-  namespace            = "retail-store"
-  service_account_name = "sa-retail-store-app-reader"
+  namespace            = "${var.environment}-retail-store"
+  service_account_name = "${var.environment}-sa-retail-store-app-reader"
   key_vault_id         = module.keyvault.key_vault_id
   role_definition_name = "Key Vault Secrets User"
   tags                 = local.common_tags
